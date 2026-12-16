@@ -75,7 +75,9 @@ model = LotteryPCN(model_name="Lottery_PCN", dkey=subkeys[1],
                    dt=1.,
                    tau_m=25.,
                    act_fx="relu",
-                   eta=0.001,
+                   score_type="LTH",
+                   eta=0.001,        ## synaptic learning rate
+                   eta_s=0.001,      ## scores learning rate
                    weight_init=dist.fan_in_gaussian(gain=jnp.sqrt(2.)),
                    exp_dir=exp_dir,
 )
