@@ -1,15 +1,15 @@
 from ngclearn import Context, MethodProcess, JointProcess
 from ngclearn.utils.io_utils import makedir
 from jax import numpy as jnp, random, jit
-from ngclearn.components import GaussianErrorCell as ErrorCell, RateCell, HebbianPatchedSynapse
-from ngclearn.components.synapses.patched.scorePatchedSynapse import _get_subnet
+from ngclearn.components import GaussianErrorCell as ErrorCell, RateCell, HebbianScorePatchedSynapse
+from ngclearn.operations.score import get_subnet
 from ngclearn.utils.distribution_generator import DistributionGenerator as dist
 
 ## Main LotteryPCN model object
 class LotteryPCN():
     """
     Structure for constructing the lottery ticket predictive coding network (LotteryPCN),
-    i.e., the PCN of Whittington & Bogacz (2017) where synapses with the lowest magnitude
+    i.e., the PCN of Whittington & Bogacz (2017) where synapses with the lowest score magnitude
     are pruned after training and whose active synapses are re_initialize to their initial
     values as in:
 
@@ -40,6 +40,16 @@ class LotteryPCN():
 
         act_fx: activation function to use for internal neuronal layers
 
+        eta: learning rate of the synaptic weights (Default: 0.001); if set to 0, the weights stay fixed
+
+        eta_s: learning rate of the synaptic scores (Default: None, which uses eta, as a "LTH"
+            score only stays equal to its synapse at the learning rate of its synapse)
+
+        score_init: a kernel to drive initialization of the synaptic scores (Default: None, which
+            starts a "LTH" score at its synapse and a "popup" score at fan-in uniform values)
+
+        score_type: score type used to select the pruned synapses (Default: "LTH")
+
         exp_dir: experimental directory to save model results
 
         model_name: unique model name to stamp the output files/dirs with
@@ -57,9 +67,12 @@ class LotteryPCN():
                  tau_m=10.,
                  act_fx="tanh",
                  eta=0.001,
+                 eta_s=None,
                  exp_dir="exp",
                  model_name="pc_disc",
                  weight_init=None,
+                 score_init=None,
+                 score_type="LTH",
                  loadDir=None,
                  **kwargs
                  ):
@@ -73,8 +86,11 @@ class LotteryPCN():
 
         self.T = T
         self.dt = dt
+        self.score_type = score_type
         ## hard-coded meta-parameters for this model
         optim_type = "adam"
+        if eta_s is None:
+            eta_s = eta
         if loadDir is not None:
             ## build from disk
             self.load_from_disk(loadDir)
@@ -102,36 +118,45 @@ class LotteryPCN():
                 ## stateless: target y clamped
                 self.z3 = RateCell("z3", n_units=out_dim, tau_m=0., act_fx="identity")
                 ### set up generative/forward synapses
-                self.W1 = HebbianPatchedSynapse("W1",
-                                                shape=(in_dim, hid1_dim),
-                                                eta=eta,
-                                                weight_init=weight_init,
-                                                bias_init=dist.constant(value=0.),
-                                                w_bound=0.,
-                                                optim_type=optim_type,
-                                                sign_value=-1.,
-                                                key=subkeys[4]
-                                                )
-                self.W2 = HebbianPatchedSynapse("W2",
-                                                shape=(hid1_dim, hid2_dim),
-                                                eta=eta,
-                                                weight_init=weight_init,
-                                                bias_init=dist.constant(value=0.),
-                                                w_bound=0.,
-                                                optim_type=optim_type,
-                                                sign_value=-1.,
-                                                key=subkeys[5]
-                                                )
-                self.W3 = HebbianPatchedSynapse("W3",
-                                                shape=(hid2_dim, out_dim),
-                                                eta=eta,
-                                                weight_init=weight_init,
-                                                bias_init=dist.constant(value=0.),
-                                                w_bound=0.,
-                                                optim_type=optim_type,
-                                                sign_value=-1.,
-                                                key=subkeys[6]
-                                                )
+                self.W1 = HebbianScorePatchedSynapse("W1",
+                                                     shape=(in_dim, hid1_dim),
+                                                     eta=eta,
+                                                     eta_s=eta_s,
+                                                     weight_init=weight_init,
+                                                     bias_init=dist.constant(value=0.),
+                                                     score_init=score_init,
+                                                     score_type=score_type,
+                                                     w_bound=0.,
+                                                     optim_type=optim_type,
+                                                     sign_value=-1.,
+                                                     key=subkeys[4]
+                                                     )
+                self.W2 = HebbianScorePatchedSynapse("W2",
+                                                     shape=(hid1_dim, hid2_dim),
+                                                     eta=eta,
+                                                     eta_s=eta_s,
+                                                     weight_init=weight_init,
+                                                     bias_init=dist.constant(value=0.),
+                                                     score_init=score_init,
+                                                     score_type=score_type,
+                                                     w_bound=0.,
+                                                     optim_type=optim_type,
+                                                     sign_value=-1.,
+                                                     key=subkeys[5]
+                                                     )
+                self.W3 = HebbianScorePatchedSynapse("W3",
+                                                     shape=(hid2_dim, out_dim),
+                                                     eta=eta,
+                                                     eta_s=eta_s,
+                                                     weight_init=weight_init,
+                                                     bias_init=dist.constant(value=0.),
+                                                     score_init=score_init,
+                                                     score_type=score_type,
+                                                     w_bound=0.,
+                                                     optim_type=optim_type,
+                                                     sign_value=-1.,
+                                                     key=subkeys[6]
+                                                     )
 
                 ## wire z0 to e1.mu via W1
                 self.z0.zF >> self.W1.inputs
@@ -228,7 +253,7 @@ class LotteryPCN():
                 self.project = project_process
 
         ## initial synaptic parameters (what the surviving synapses get re_initialize back to)
-        self.params_init = [(W.weights.get(), W.biases.get(), W.opt_params.get())
+        self.params_init = [(W.weights.get(), W.biases.get(), W.scores.get(), W.opt_params.get(), W.opt_params_s.get())
                              for W in (self.W1, self.W2, self.W3)
                             ]
 
@@ -243,24 +268,30 @@ class LotteryPCN():
         self.eq3.target.set(y)
 
     def prune(self, rate):
-        ## prune among the active synapses those with lowest magnitude |W| (output layer at half the rate)
+        ## prune among the active synapses those with lowest score/weights magnitude (here M(S)=|S| and S=W)
         for W, r in zip((self.W1, self.W2, self.W3), (rate, rate, rate / 2.)):
             W_active = W.weights.get()
             mask = W_active != 0.
             n_ON = jnp.sum(mask)
             n_keep = int((1. - r) * n_ON)
-            subnet_keep = _get_subnet(S=W_active, mask=mask, n_keep=n_keep)
+            S = W.scores.get()
+            subnet_keep = get_subnet(S=S, mask=mask, n_keep=n_keep, score_type=self.score_type)
             W.weights.set(W_active * subnet_keep)
 
     def reset_weights(self, dkey=None):
         ## reset/reinit the active synapses to their initial values (or to new random vals if dkey is given)
-        for W, (weights, biases, init_params) in zip((self.W1, self.W2, self.W3), self.params_init):
+        for W, (weights, biases, scores, init_params, init_params_s) in zip((self.W1, self.W2, self.W3),
+                                                                           self.params_init):
             if dkey is not None:
                 dkey, subkey = random.split(dkey)
                 weights = W.weight_init(W.shape, subkey)
+                if self.score_type == "LTH":
+                    scores = weights
             W.weights.set(weights * (W.weights.get() != 0.))
             W.biases.set(biases)
+            W.scores.set(scores)
             W.opt_params.set(init_params)
+            W.opt_params_s.set(init_params_s)
 
     def save_to_disk(self, params_only=False):
         """
@@ -361,11 +392,6 @@ class LotteryPCN():
                                                                       jnp.linalg.norm(_b2),
                                                                       jnp.linalg.norm(_b3))
         return _norms
-
-
-
-
-
 
 
 
